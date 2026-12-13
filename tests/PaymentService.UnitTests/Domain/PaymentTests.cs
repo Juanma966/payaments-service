@@ -41,14 +41,21 @@ public class PaymentTests
     }
 
     [Fact]
-    public void Create_ValidArguments_StartsInUndefinedStatus()
+    public void Create_ValidArguments_StartsInPendingStatus()
     {
-        // Documents current behavior: no initial status is assigned, so Estado is default(PaymentStatus) = 0,
-        // which is not a defined enum member (enum starts at Aprobado = 1).
         var payment = CreateValidPayment();
 
-        Assert.Equal((PaymentStatus)0, payment.Estado);
-        Assert.False(Enum.IsDefined(payment.Estado));
+        Assert.Equal(PaymentStatus.Pendiente, payment.Estado);
+        Assert.True(Enum.IsDefined(payment.Estado));
+    }
+
+    [Fact]
+    public void PaymentStatus_ExistingNumericValues_AreUnchanged()
+    {
+        Assert.Equal(0, (int)PaymentStatus.Pendiente);
+        Assert.Equal(1, (int)PaymentStatus.Aprobado);
+        Assert.Equal(2, (int)PaymentStatus.Rechazado);
+        Assert.Equal(3, (int)PaymentStatus.Revertido);
     }
 
     [Fact]
@@ -135,37 +142,48 @@ public class PaymentTests
         var ex = Assert.Throws<DomainRuleException>(() => payment.Aprobar(transactionId!));
 
         Assert.Equal("An approved payment requires a transaction id", ex.Message);
-        Assert.NotEqual(PaymentStatus.Aprobado, payment.Estado);
+        Assert.Equal(PaymentStatus.Pendiente, payment.Estado);
         Assert.Null(payment.TransaccionId);
     }
 
     [Fact]
-    public void Aprobar_RejectedPayment_ApprovesAndClearsReason()
+    public void Aprobar_RejectedPayment_ThrowsDomainRuleExceptionAndKeepsState()
     {
-        // Documents current behavior: Aprobar has no guard on the current status,
-        // so a rejected payment can be approved afterwards.
         var payment = CreateValidPayment();
         payment.Rechazar("insufficient funds");
 
-        payment.Aprobar("tx-1");
+        var ex = Assert.Throws<DomainRuleException>(() => payment.Aprobar("tx-1"));
 
-        Assert.Equal(PaymentStatus.Aprobado, payment.Estado);
-        Assert.Equal("tx-1", payment.TransaccionId);
-        Assert.Null(payment.Motivo);
+        Assert.Equal("Only a pending payment can be approved (current status: Rechazado)", ex.Message);
+        Assert.Equal(PaymentStatus.Rechazado, payment.Estado);
+        Assert.Null(payment.TransaccionId);
+        Assert.Equal("insufficient funds", payment.Motivo);
     }
 
     [Fact]
-    public void Aprobar_RevertedPayment_ApprovesAgain()
+    public void Aprobar_RevertedPayment_ThrowsDomainRuleExceptionAndKeepsState()
     {
-        // Documents current behavior: a reverted payment can be re-approved (no status guard).
         var payment = CreateApprovedPayment();
         payment.Revertir("order failed");
 
-        payment.Aprobar("tx-2");
+        var ex = Assert.Throws<DomainRuleException>(() => payment.Aprobar("tx-2"));
 
+        Assert.Equal("Only a pending payment can be approved (current status: Revertido)", ex.Message);
+        Assert.Equal(PaymentStatus.Revertido, payment.Estado);
+        Assert.Equal("tx-123", payment.TransaccionId);
+        Assert.Equal("order failed", payment.Motivo);
+    }
+
+    [Fact]
+    public void Aprobar_AlreadyApprovedPayment_ThrowsDomainRuleExceptionAndKeepsTransactionId()
+    {
+        var payment = CreateApprovedPayment();
+
+        var ex = Assert.Throws<DomainRuleException>(() => payment.Aprobar("tx-other"));
+
+        Assert.Equal("Only a pending payment can be approved (current status: Aprobado)", ex.Message);
         Assert.Equal(PaymentStatus.Aprobado, payment.Estado);
-        Assert.Equal("tx-2", payment.TransaccionId);
-        Assert.Null(payment.Motivo);
+        Assert.Equal("tx-123", payment.TransaccionId);
     }
 
     // ---------- Rechazar ----------
@@ -189,22 +207,35 @@ public class PaymentTests
 
         var ex = Assert.Throws<DomainRuleException>(() => payment.Rechazar("too late"));
 
-        Assert.Equal("An approved payment cannot be rejected", ex.Message);
+        Assert.Equal("Only a pending payment can be rejected (current status: Aprobado)", ex.Message);
         Assert.Equal(PaymentStatus.Aprobado, payment.Estado);
         Assert.Null(payment.Motivo);
     }
 
     [Fact]
-    public void Rechazar_RevertedPayment_SetsRejectedStatus()
+    public void Rechazar_RevertedPayment_ThrowsDomainRuleExceptionAndKeepsState()
     {
-        // Documents current behavior: only Aprobado is guarded, so Revertido -> Rechazado is allowed.
         var payment = CreateApprovedPayment();
         payment.Revertir("order failed");
 
-        payment.Rechazar("rejected after revert");
+        var ex = Assert.Throws<DomainRuleException>(() => payment.Rechazar("rejected after revert"));
 
+        Assert.Equal("Only a pending payment can be rejected (current status: Revertido)", ex.Message);
+        Assert.Equal(PaymentStatus.Revertido, payment.Estado);
+        Assert.Equal("order failed", payment.Motivo);
+    }
+
+    [Fact]
+    public void Rechazar_AlreadyRejectedPayment_ThrowsDomainRuleExceptionAndKeepsReason()
+    {
+        var payment = CreateValidPayment();
+        payment.Rechazar("first");
+
+        var ex = Assert.Throws<DomainRuleException>(() => payment.Rechazar("second"));
+
+        Assert.Equal("Only a pending payment can be rejected (current status: Rechazado)", ex.Message);
         Assert.Equal(PaymentStatus.Rechazado, payment.Estado);
-        Assert.Equal("rejected after revert", payment.Motivo);
+        Assert.Equal("first", payment.Motivo);
     }
 
     // ---------- AsignarPedido ----------
@@ -276,7 +307,8 @@ public class PaymentTests
 
         var ex = Assert.Throws<DomainRuleException>(() => payment.Revertir("x"));
 
-        Assert.Equal("Only an approved payment can be reverted", ex.Message);
+        Assert.Equal("Only an approved payment can be reverted (current status: Pendiente)", ex.Message);
+        Assert.Equal(PaymentStatus.Pendiente, payment.Estado);
     }
 
     [Fact]
@@ -287,7 +319,7 @@ public class PaymentTests
 
         var ex = Assert.Throws<DomainRuleException>(() => payment.Revertir("x"));
 
-        Assert.Equal("Only an approved payment can be reverted", ex.Message);
+        Assert.Equal("Only an approved payment can be reverted (current status: Rechazado)", ex.Message);
         Assert.Equal(PaymentStatus.Rechazado, payment.Estado);
     }
 
@@ -311,7 +343,7 @@ public class PaymentTests
 
         var ex = Assert.Throws<DomainRuleException>(() => payment.Revertir("second"));
 
-        Assert.Equal("Only an approved payment can be reverted", ex.Message);
+        Assert.Equal("Only an approved payment can be reverted (current status: Revertido)", ex.Message);
         Assert.Equal("first", payment.Motivo);
     }
 }

@@ -22,6 +22,7 @@ public class Payment : BaseEntity
         UsuarioId = usuarioId;
         Monto = monto;
         UltimosDigitos = ultimosDigitos;
+        Estado = PaymentStatus.Pendiente;
         Fecha = DateTime.UtcNow;
     }
 
@@ -43,6 +44,9 @@ public class Payment : BaseEntity
 
     public void Aprobar(string transaccionId)
     {
+        if (Estado != PaymentStatus.Pendiente)
+            throw new DomainRuleException($"Only a pending payment can be approved (current status: {Estado})");
+
         if (string.IsNullOrWhiteSpace(transaccionId))
             throw new DomainRuleException("An approved payment requires a transaction id");
 
@@ -53,8 +57,8 @@ public class Payment : BaseEntity
 
     public void Rechazar(string motivo)
     {
-        if (Estado == PaymentStatus.Aprobado)
-            throw new DomainRuleException("An approved payment cannot be rejected");
+        if (Estado != PaymentStatus.Pendiente)
+            throw new DomainRuleException($"Only a pending payment can be rejected (current status: {Estado})");
 
         Estado = PaymentStatus.Rechazado;
         Motivo = motivo;
@@ -74,7 +78,7 @@ public class Payment : BaseEntity
     public void Revertir(string motivo)
     {
         if (Estado != PaymentStatus.Aprobado)
-            throw new DomainRuleException("Only an approved payment can be reverted");
+            throw new DomainRuleException($"Only an approved payment can be reverted (current status: {Estado})");
 
         if (PedidoId is not null)
             throw new DomainRuleException("A payment that already has an order cannot be reverted");

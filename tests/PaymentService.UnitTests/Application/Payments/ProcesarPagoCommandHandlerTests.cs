@@ -292,12 +292,16 @@ public class ProcesarPagoCommandHandlerTests
         new object[] { new ExternalServiceException("monolith 502") },
         new object[] { new ExternalServiceException("monolith timeout", servicioNoDisponible: true) },
         new object[] { new DomainRuleException("stock changed") },
-        new object[] { new NotFoundException("Prenda", Guid.Empty) }
+        new object[] { new NotFoundException("Prenda", Guid.Empty) },
+        new object[] { new HttpRequestException("socket closed") },
+        new object[] { new TaskCanceledException("http client timeout") },
+        new object[] { new OperationCanceledException("request aborted") },
+        new object[] { new InvalidOperationException("unexpected failure") }
     };
 
     [Theory]
     [MemberData(nameof(CompensableOrderFailures))]
-    public async Task Handle_OrderCreationFails_PersistsRevertedPaymentAndThrowsExternalServiceException(Exception failure)
+    public async Task Handle_OrderCreationFails_RefundsPersistsRevertedPaymentAndThrowsExternalServiceException(Exception failure)
     {
         // Arrange
         GivenPrenda(_prendaA, price: 10m, stock: 5);
@@ -319,9 +323,17 @@ public class ProcesarPagoCommandHandlerTests
         Assert.False(ex.ServicioNoDisponible);
         Assert.Contains(saved.Id.ToString(), ex.Message);
         Assert.Contains(failure.Message, ex.Message);
+        Assert.Same(failure, ex.InnerException);
 
+        _gateway.Received(1).Reembolsar("tx-1");
         await _payments.Received(1).AddAsync(saved, CancellationToken.None);
         await _unitOfWork.Received(1).SaveChangesAsync(CancellationToken.None);
+        Received.InOrder(() =>
+        {
+            _gateway.Reembolsar("tx-1");
+            _payments.AddAsync(saved, CancellationToken.None);
+            _unitOfWork.SaveChangesAsync(CancellationToken.None);
+        });
     }
 
     [Fact]
@@ -344,38 +356,113 @@ public class ProcesarPagoCommandHandlerTests
     }
 
     [Fact]
-    public async Task Handle_OrderCreationFailsWithUnexpectedException_PropagatesWithoutPersistingCharge()
+    public async Task Handle_OrderCreationCancelledByCallerToken_StillRefundsAndPersistsWithNoneToken()
     {
-        // Documents current behavior (suspected bug): only DomainException/ExternalServiceException trigger
-        // compensation. Any other failure (e.g. HttpRequestException, TaskCanceledException) after the
-        // gateway approved the charge escapes without reverting or persisting the payment.
+        // Arrange: the caller's token is cancelled while the order is being created
+        using var cts = new CancellationTokenSource();
         GivenPrenda(_prendaA, price: 10m, stock: 5);
         var command = BuildCommand(new ItemDto(_prendaA, 1));
         _gateway.Cobrar(Arg.Any<decimal>(), Arg.Any<string>()).Returns(new GatewayResult(true, "tx-1", null));
         _monolith.CrearPedidoAsync(Arg.Any<List<ItemDto>>(), Arg.Any<CancellationToken>())
-            .ThrowsAsync(new HttpRequestException("socket closed"));
+            .Returns<Task<PedidoCreadoDto>>(_ =>
+            {
+                cts.Cancel();
+                throw new OperationCanceledException(cts.Token);
+            });
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => _sut.Handle(command, CancellationToken.None));
+        // Act
+        var ex = await Assert.ThrowsAsync<ExternalServiceException>(() => _sut.Handle(command, cts.Token));
 
-        _gateway.Received(1).Cobrar(10m, CardNumber);
-        await _payments.DidNotReceiveWithAnyArgs().AddAsync(default!, default);
-        await _unitOfWork.DidNotReceiveWithAnyArgs().SaveChangesAsync(default);
+        // Assert
+        Assert.IsAssignableFrom<OperationCanceledException>(ex.InnerException);
+        _gateway.Received(1).Reembolsar("tx-1");
+        var saved = CaptureAddedPayment();
+        Assert.Equal(PaymentStatus.Revertido, saved!.Estado);
+        await _payments.Received(1).AddAsync(saved, CancellationToken.None);
+        await _unitOfWork.Received(1).SaveChangesAsync(CancellationToken.None);
     }
 
     [Fact]
-    public async Task Handle_GatewayApprovesWithoutTransactionId_ThrowsDomainRuleExceptionWithoutPersisting()
+    public async Task Handle_OrderCreationFailsAndRefundFails_PersistsRevertedPaymentFlaggedForAttention()
     {
-        // Documents current behavior (suspected bug): the gateway approved (money charged) but the
-        // null TransaccionId makes Payment.Aprobar throw, so nothing is persisted and no order is created.
+        // Arrange
         GivenPrenda(_prendaA, price: 10m, stock: 5);
         var command = BuildCommand(new ItemDto(_prendaA, 1));
-        _gateway.Cobrar(Arg.Any<decimal>(), Arg.Any<string>()).Returns(new GatewayResult(true, null, null));
+        var orderFailure = new HttpRequestException("socket closed");
+        _gateway.Cobrar(Arg.Any<decimal>(), Arg.Any<string>()).Returns(new GatewayResult(true, "tx-1", null));
+        _gateway.When(g => g.Reembolsar(Arg.Any<string>())).Do(_ => throw new InvalidOperationException("gateway down"));
+        _monolith.CrearPedidoAsync(Arg.Any<List<ItemDto>>(), Arg.Any<CancellationToken>()).ThrowsAsync(orderFailure);
 
-        var ex = await Assert.ThrowsAsync<DomainRuleException>(() => _sut.Handle(command, CancellationToken.None));
+        // Act
+        var ex = await Assert.ThrowsAsync<ExternalServiceException>(() => _sut.Handle(command, CancellationToken.None));
 
-        Assert.Equal("An approved payment requires a transaction id", ex.Message);
+        // Assert: the record is never lost, even when the refund fails
+        var saved = CaptureAddedPayment();
+        Assert.NotNull(saved);
+        Assert.Equal(PaymentStatus.Revertido, saved!.Estado);
+        Assert.Equal("tx-1", saved.TransaccionId);
+        Assert.Contains("Refund FAILED", saved.Motivo);
+        Assert.Contains("gateway down", saved.Motivo);
+
+        Assert.Contains("refund", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("failed", ex.Message);
+        Assert.Contains("gateway down", ex.Message);
+        Assert.Contains("tx-1", ex.Message);
+        Assert.Same(orderFailure, ex.InnerException);
+
+        _gateway.Received(1).Reembolsar("tx-1");
+        await _payments.Received(1).AddAsync(saved, CancellationToken.None);
+        await _unitOfWork.Received(1).SaveChangesAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Handle_OrderCreated_DoesNotRefund()
+    {
+        // Arrange
+        GivenPrenda(_prendaA, price: 10m, stock: 5);
+        var command = BuildCommand(new ItemDto(_prendaA, 1));
+        _gateway.Cobrar(Arg.Any<decimal>(), Arg.Any<string>()).Returns(new GatewayResult(true, "tx-1", null));
+        _monolith.CrearPedidoAsync(Arg.Any<List<ItemDto>>(), Arg.Any<CancellationToken>())
+            .Returns(new PedidoCreadoDto(Guid.NewGuid(), 10m));
+
+        // Act
+        await _sut.Handle(command, CancellationToken.None);
+
+        // Assert
+        _gateway.DidNotReceiveWithAnyArgs().Reembolsar(default!);
+    }
+
+    // ---------- Gateway contract violation ----------
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task Handle_GatewayApprovesWithoutTransactionId_PersistsRejectedRecordAndThrowsExternalServiceException(string? transactionId)
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource();
+        GivenPrenda(_prendaA, price: 10m, stock: 5);
+        var command = BuildCommand(new ItemDto(_prendaA, 1));
+        _gateway.Cobrar(Arg.Any<decimal>(), Arg.Any<string>()).Returns(new GatewayResult(true, transactionId, null));
+
+        // Act
+        var ex = await Assert.ThrowsAsync<ExternalServiceException>(() => _sut.Handle(command, cts.Token));
+
+        // Assert
+        var saved = CaptureAddedPayment();
+        Assert.NotNull(saved);
+        Assert.Equal(PaymentStatus.Rechazado, saved!.Estado);
+        Assert.Null(saved.TransaccionId);
+        Assert.Contains("without a transaction id", saved.Motivo);
+        Assert.Contains(saved.Id.ToString(), ex.Message);
+        Assert.Contains("without a transaction id", ex.Message);
+        Assert.False(ex.ServicioNoDisponible);
+
+        await _payments.Received(1).AddAsync(saved, CancellationToken.None);
+        await _unitOfWork.Received(1).SaveChangesAsync(CancellationToken.None);
         await _monolith.DidNotReceiveWithAnyArgs().CrearPedidoAsync(default!, default);
-        await _payments.DidNotReceiveWithAnyArgs().AddAsync(default!, default);
+        _gateway.DidNotReceiveWithAnyArgs().Reembolsar(default!);
     }
 
     // ---------- Input edge cases (normally blocked by the validator) ----------

@@ -16,4 +16,11 @@ public class FakePaymentGateway : IPaymentGateway
         TarjetaSinFondos => new GatewayResult(false, null, "Fondos insuficientes"),
         _ => new GatewayResult(false, null, "Tarjeta no reconocida")
     };
+
+    public void Reembolsar(string transaccionId)
+    {
+        // Simulated: any non-empty transaction id is refunded successfully.
+        if (string.IsNullOrWhiteSpace(transaccionId))
+            throw new ArgumentException("A transaction id is required to refund a charge", nameof(transaccionId));
+    }
 }

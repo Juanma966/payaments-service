@@ -59,23 +59,31 @@ public class ProcesarPagoCommandHandler : IRequestHandler<ProcesarPagoCommand, P
             return ToResponse(payment);
         }
 
-        // 5. Approved -> ask the monolith to create the order (forwarding the user's JWT)
-        payment.Aprobar(resultado.TransaccionId!);
+        // 5. Approved without a transaction id -> gateway contract violation.
+        //    The charge cannot be refunded or traced, so keep a record for manual review and fail.
+        if (string.IsNullOrWhiteSpace(resultado.TransaccionId))
+        {
+            payment.Rechazar("Gateway approved the charge without a transaction id; manual review required");
+            await _payments.AddAsync(payment, CancellationToken.None);
+            await _unitOfWork.SaveChangesAsync(CancellationToken.None);
+
+            throw new ExternalServiceException(
+                $"The payment gateway approved payment {payment.Id} without a transaction id; it was recorded for manual review");
+        }
+
+        // 6. Approved -> ask the monolith to create the order (forwarding the user's JWT)
+        payment.Aprobar(resultado.TransaccionId);
 
         PedidoCreadoDto pedido;
         try
         {
             pedido = await _monolith.CrearPedidoAsync(request.Items, cancellationToken);
         }
-        catch (Exception ex) when (ex is DomainException or ExternalServiceException)
+        catch (Exception ex)
         {
-            // Compensation: never keep a charge without an order
-            payment.Revertir($"Order could not be created: {ex.Message}");
-            await _payments.AddAsync(payment, CancellationToken.None);
-            await _unitOfWork.SaveChangesAsync(CancellationToken.None);
-
-            throw new ExternalServiceException(
-                $"The payment {payment.Id} was reverted because the monolith could not create the order: {ex.Message}");
+            // Compensation: never keep a charge without an order, whatever the failure was
+            // (domain/monolith errors, transport errors, timeouts, cancellation...).
+            throw await CompensarAsync(payment, ex);
         }
 
         payment.AsignarPedido(pedido.PedidoId);
@@ -83,6 +91,39 @@ public class ProcesarPagoCommandHandler : IRequestHandler<ProcesarPagoCommand, P
         await _unitOfWork.SaveChangesAsync(cancellationToken);
 
         return ToResponse(payment);
+    }
+
+    /// <summary>
+    /// Refunds the charge at the gateway, marks the payment as reverted and persists it
+    /// (with CancellationToken.None so a cancelled request never loses the record).
+    /// Returns the exception the caller must throw.
+    /// </summary>
+    private async Task<ExternalServiceException> CompensarAsync(Payment payment, Exception failure)
+    {
+        Exception? refundFailure = null;
+        try
+        {
+            _gateway.Reembolsar(payment.TransaccionId!);
+        }
+        catch (Exception ex)
+        {
+            refundFailure = ex;
+        }
+
+        var motivo = refundFailure is null
+            ? $"Order could not be created: {failure.Message}"
+            : $"Order could not be created: {failure.Message}. Refund FAILED, manual attention required: {refundFailure.Message}";
+
+        payment.Revertir(motivo);
+        await _payments.AddAsync(payment, CancellationToken.None);
+        await _unitOfWork.SaveChangesAsync(CancellationToken.None);
+
+        var mensaje = refundFailure is null
+            ? $"The payment {payment.Id} was reverted because the monolith could not create the order: {failure.Message}"
+            : $"The payment {payment.Id} was reverted because the monolith could not create the order: {failure.Message}. " +
+              $"The refund of transaction {payment.TransaccionId} failed and requires manual attention: {refundFailure.Message}";
+
+        return new ExternalServiceException(mensaje, servicioNoDisponible: false, innerException: failure);
     }
 
     private static ProcesarPagoResponse ToResponse(Payment payment) => new()
