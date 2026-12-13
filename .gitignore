@@ -485,3 +485,8 @@ $RECYCLE.BIN/
 
 # Local AI tooling
 .atl/
+
+# Local SQLite databases
+*.db
+*.db-shm
+*.db-wal
